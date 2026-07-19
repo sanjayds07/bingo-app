@@ -1,0 +1,128 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Space Grotesk", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer utilities {
+  /* ── Glassmorphism ────────────────────────────────────────────────────────── */
+  .glass {
+    background: rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
+  }
+
+  .glass-card {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  /* ── Animated mesh gradient background ───────────────────────────────────── */
+  .mesh-bg {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    z-index: -1;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(67, 56, 202, 0.45) 0%, transparent 40%),
+      radial-gradient(circle at 80% 80%, rgba(157, 23, 77, 0.35) 0%, transparent 40%),
+      radial-gradient(circle at 50% 50%, #1e1b4b 0%, #0f172a 100%);
+    animation: meshShift 20s ease-in-out infinite alternate;
+  }
+
+  @keyframes meshShift {
+    0%   { background-position: 0% 0%, 100% 100%, center; }
+    50%  { background-position: 5% 10%, 95% 90%, center; }
+    100% { background-position: 0% 0%, 100% 100%, center; }
+  }
+
+  /* ── Bingo board cells ───────────────────────────────────────────────────── */
+  .bingo-cell-marked {
+    background: linear-gradient(135deg, #ec4899 0%, #8b5cf6 100%);
+    border: none !important;
+    box-shadow: 0 0 15px rgba(236, 72, 153, 0.4);
+  }
+
+  .bingo-letter-active {
+    color: white !important;
+    background: #fbbf24 !important;
+    border-color: #fbbf24 !important;
+    box-shadow: 0 0 20px rgba(251, 191, 36, 0.5) !important;
+    text-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+  }
+
+  /* ── Login / Auth form animations ───────────────────────────────────────── */
+  .auth-input-glow:focus {
+    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.3), 0 0 20px rgba(99, 102, 241, 0.1);
+  }
+
+  .auth-btn-shimmer {
+    position: relative;
+    overflow: hidden;
+  }
+
+  .auth-btn-shimmer::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: -100%;
+    width: 60%;
+    height: 100%;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.12) 50%,
+      transparent 100%
+    );
+    transform: skewX(-20deg);
+    animation: shimmer 2.5s ease-in-out infinite;
+  }
+
+  @keyframes shimmer {
+    0%   { left: -100%; }
+    60%  { left: 150%; }
+    100% { left: 150%; }
+  }
+
+  /* ── Slide-up entry animation ────────────────────────────────────────────── */
+  .slide-up {
+    animation: slideUp 0.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  @keyframes slideUp {
+    from { opacity: 0; transform: translateY(24px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ── Fade in ─────────────────────────────────────────────────────────────── */
+  .fade-in {
+    animation: fadeIn 0.35s ease both;
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+
+  /* ── Pulsing glow for win ────────────────────────────────────────────────── */
+  .glow-gold {
+    animation: glowGold 2s ease-in-out infinite alternate;
+  }
+
+  @keyframes glowGold {
+    from { box-shadow: 0 0 10px rgba(251, 191, 36, 0.3); }
+    to   { box-shadow: 0 0 30px rgba(251, 191, 36, 0.7), 0 0 60px rgba(251, 191, 36, 0.3); }
+  }
+
+  /* ── Smooth tab indicator ────────────────────────────────────────────────── */
+  .tab-active-indicator {
+    transition: left 0.3s cubic-bezier(0.4, 0, 0.2, 1), width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}

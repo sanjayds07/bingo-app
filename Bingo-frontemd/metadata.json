@@ -1,0 +1,6 @@
+{
+  "name": "Multiplayer Bingo",
+  "description": "A real-time multiplayer 5x5 Bingo game with room-based isolation, randomized boards, turn-based number selection, and synchronized live updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
