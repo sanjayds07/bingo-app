@@ -8,7 +8,7 @@ def serve_react_app(request):
     Serve the main React application entrypoint index.html
     from the frontend production build.
     """
-    index_path = os.path.join(settings.BASE_DIR, '../Bingo-frontemd/dist/index.html')
+    index_path = settings.BASE_DIR.parent / 'Bingo-frontemd' / 'dist' / 'index.html'
     try:
         with open(index_path, 'r', encoding='utf-8') as f:
             return HttpResponse(f.read())

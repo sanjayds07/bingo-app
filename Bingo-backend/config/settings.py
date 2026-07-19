@@ -28,9 +28,15 @@ env = environ.Env(
 environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
 
 # ── Security ──────────────────────────────────────────────────────────────────
-SECRET_KEY = env('SECRET_KEY')
+SECRET_KEY = env('SECRET_KEY', default='django-insecure-production-must-override-this-secret-key-12345')
 DEBUG = env('DEBUG')
 ALLOWED_HOSTS = env('ALLOWED_HOSTS')
+
+# Render deployment environments set RENDER_EXTERNAL_HOSTNAME automatically
+RENDER_EXTERNAL_HOSTNAME = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
+if RENDER_EXTERNAL_HOSTNAME:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
+
 if DEBUG and '*' not in ALLOWED_HOSTS:
     ALLOWED_HOSTS.append('*')
 
@@ -108,20 +114,28 @@ if IS_TESTING or USE_SQLITE:
         }
     }
 else:
-    DATABASES = {
-        'default': {
-            'ENGINE': env('DB_ENGINE', default='django.db.backends.postgresql'),
-            'NAME': env('DB_NAME', default='bingo_db'),
-            'USER': env('DB_USER', default='bingo_user'),
-            'PASSWORD': env('DB_PASSWORD', default='bingo_password'),
-            'HOST': env('DB_HOST', default='localhost'),
-            'PORT': env('DB_PORT', default='5432'),
-            'CONN_MAX_AGE': 60,
-            'OPTIONS': {
-                'connect_timeout': 10,
-            },
+    # If DATABASE_URL is provided, use django-environ's db parser.
+    # Otherwise, fall back to individual parameters.
+    database_url = env.str('DATABASE_URL', default='')
+    if database_url:
+        DATABASES = {
+            'default': env.db('DATABASE_URL')
         }
-    }
+    else:
+        DATABASES = {
+            'default': {
+                'ENGINE': env('DB_ENGINE', default='django.db.backends.postgresql'),
+                'NAME': env('DB_NAME', default='bingo_db'),
+                'USER': env('DB_USER', default='bingo_user'),
+                'PASSWORD': env('DB_PASSWORD', default='bingo_password'),
+                'HOST': env('DB_HOST', default='localhost'),
+                'PORT': env('DB_PORT', default='5432'),
+                'CONN_MAX_AGE': 60,
+                'OPTIONS': {
+                    'connect_timeout': 10,
+                },
+            }
+        }
 
 # ── Redis / InMemory Channels ─────────────────────────────────────────────────
 REDIS_URL = env('REDIS_URL', default='redis://localhost:6379/0')
@@ -201,6 +215,10 @@ CORS_ALLOWED_ORIGINS = env.list('CORS_ALLOWED_ORIGINS', default=['http://localho
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_ALL_ORIGINS = DEBUG  # Allow all in debug mode
 CSRF_TRUSTED_ORIGINS = env.list('CSRF_TRUSTED_ORIGINS', default=['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000', 'http://127.0.0.1:3000'])
+
+if RENDER_EXTERNAL_HOSTNAME:
+    CSRF_TRUSTED_ORIGINS.append(f'https://{RENDER_EXTERNAL_HOSTNAME}')
+    CSRF_TRUSTED_ORIGINS.append(f'http://{RENDER_EXTERNAL_HOSTNAME}')
 
 # ── Password Validation ───────────────────────────────────────────────────────
 AUTH_PASSWORD_VALIDATORS = [

@@ -23,12 +23,13 @@ urlpatterns = [
 
     # Health
     path('api/health/', health_check, name='health-check'),
+    path('health/', health_check, name='health-check-root'),
 
     # App APIs
     path('api/rooms/', include('rooms.urls')),
     path('api/games/', include('games.urls')),
     path('api/auth/', include('accounts.urls')),
 
-    # Frontend SPA fallback
-    re_path(r'^.*$', serve_react_app, name='react-app'),
+    # Frontend SPA fallback (excluding admin, api, ws, and static)
+    re_path(r'^(?!api/)(?!admin/)(?!ws/)(?!static/).*$', serve_react_app, name='react-app'),
 ]
