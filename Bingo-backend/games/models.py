@@ -9,7 +9,6 @@ GameResult:   Winner/loser result per player per game.
 
 import uuid
 
-from django.contrib.postgres.fields import ArrayField
 from django.db import models
 
 from rooms.models import GameRoom, Player
