@@ -5,8 +5,7 @@ GameRoom: The persistent room that persists between games.
 Player:   A participant in a specific room session.
 """
 
-import random
-import string
+import secrets
 import uuid
 
 from django.db import models
@@ -16,7 +15,7 @@ from django.utils import timezone
 def generate_room_code() -> str:
     """Generate a 6-character alphanumeric room code (no I, O, 0, 1 to avoid confusion)."""
     chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-    return ''.join(random.choices(chars, k=6))
+    return ''.join(secrets.choice(chars) for _ in range(6))
 
 
 class GameRoom(models.Model):

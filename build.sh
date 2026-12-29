@@ -4,7 +4,9 @@ set -o errexit
 
 echo "=== Building React Frontend ==="
 cd Bingo-frontemd
-npm install
+npm ci
+npm run lint
+npm test
 npm run build
 cd ..
 

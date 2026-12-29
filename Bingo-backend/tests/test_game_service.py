@@ -212,3 +212,55 @@ class TestGameState(GameServiceTestBase):
         other_player = Player.objects.get(id=other_resp.json()['player']['id'])
         with self.assertRaises(PlayerNotInRoom):
             get_game_state(self.game_id, other_player)
+
+
+class TestRoomIntegrity(GameServiceTestBase):
+    def detail(self, token):
+        return self.client.get(f'/api/rooms/{self.room_code}/',
+                               HTTP_AUTHORIZATION=f'GuestToken {token}')
+
+    def test_private_grids(self):
+        for token, owner in [(self.host_token, self.host_player), (self.player2_token, self.player2)]:
+            grids = self.detail(token).json()['room']['boards']
+            self.assertEqual([key for key in grids if grids[key]['grid']], [str(owner.pk)])
+
+    def test_cross_room_access_denied(self):
+        from rooms.services import create_room
+        self.assertEqual(self.detail(create_room('Other')['guest_token']).status_code, 403)
+
+    def test_revoked_token(self):
+        self.host_player.guest_token_hash = ''
+        self.host_player.save()
+        self.assertEqual(self.detail(self.host_token).status_code, 401)
+
+    def test_no_restart_while_active(self):
+        for action in ['start', 'play-again']:
+            response = self.client.post(f'/api/rooms/{self.room_code}/{action}/',
+                                        HTTP_AUTHORIZATION=f'GuestToken {self.host_token}')
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.room.game_sessions.count(), 1)
+
+    def test_recover_abandoned_turn(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from games.services.game_service import advance_disconnected_turn
+        Player.objects.filter(pk=self.host_player.pk).update(
+            is_connected=False, last_seen_at=timezone.now() - timedelta(hours=1))
+        advance_disconnected_turn(self.room.pk)
+        self.game.refresh_from_db()
+        self.assertEqual(self.game.current_turn_player, self.player2)
+
+    def test_tie_and_rematch(self):
+        grid = [list(range(n, n + 5)) for n in range(1, 26, 5)]
+        PlayerBoard.objects.filter(game=self.game).update(board_data=grid)
+        for number in range(1, 26):
+            self.game.refresh_from_db()
+            result = select_number(self.game_id, self.game.current_turn_player, number)
+            if result['is_completed']:
+                break
+        room = self.detail(self.host_token).json()['room']
+        self.assertCountEqual(room['winnerIds'], [str(self.host_player.pk), str(self.player2.pk)])
+        response = self.client.post(f'/api/rooms/{self.room_code}/play-again/',
+                                    HTTP_AUTHORIZATION=f'GuestToken {self.host_token}')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.detail(self.host_token).json()['room']['selectedNumbers'], [])

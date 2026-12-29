@@ -17,7 +17,7 @@ from games.services.turn_service import (
 class TestTurnService(TestCase):
     def setUp(self):
         # Create a room
-        self.room = GameRoom.objects.create(room_code='TURNTST')
+        self.room = GameRoom.objects.create(room_code='TURNTS')
         
         # Create players in specific join order
         self.p1 = Player.objects.create(

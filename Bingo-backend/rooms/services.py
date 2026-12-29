@@ -106,7 +106,7 @@ def join_room(room_code: str, display_name: str) -> dict:
         raise DuplicatePlayerName()
 
     # Assign next turn order
-    turn_order = room.players.count()
+    turn_order = max((p.turn_order for p in room.players.all()), default=-1) + 1
 
     player = Player.objects.create(
         room=room,
@@ -145,7 +145,7 @@ def validate_host(room: GameRoom, player: Player):
 
 def validate_min_players(room: GameRoom):
     """Raise InsufficientPlayers if not enough players."""
-    min_req = settings.BINGO_SETTINGS['MIN_PLAYERS_PER_ROOM']
+    min_req = room.min_players
     if room.player_count < min_req:
         raise InsufficientPlayers(min_req)
 
@@ -161,93 +161,48 @@ def mark_player_connected(player: Player, connected: bool):
     )
 
 
-def serialize_game_room(room: GameRoom) -> dict:
-    """
-    Serialize the complete GameRoom representation matching the React frontend client expectations.
-    """
+def serialize_game_room(room: GameRoom, viewer_id=None) -> dict:
+    """Only the authenticated viewer receives a grid and line positions."""
+    from games.models import GameResult, PlayerBoard
     from games.services.game_service import get_active_game
-    from games.models import PlayerBoard, GameResult
 
-    game_session = get_active_game(room)
-    if not game_session and room.status == GameRoom.Status.COMPLETED:
-        game_session = room.game_sessions.order_by('-started_at').first()
+    game = get_active_game(room)
+    if not game and room.status == GameRoom.Status.COMPLETED:
+        game = room.game_sessions.order_by('-started_at').first()
 
-    # Players list serialization
-    players_list = []
-    for p in room.players.all().order_by('turn_order', 'joined_at'):
-        completed_lines = []
-        bingo_count = 0
-        if game_session:
-            try:
-                board = PlayerBoard.objects.get(game=game_session, player=p)
-                completed_lines = board.completed_lines
-                bingo_count = len(completed_lines)
-            except PlayerBoard.DoesNotExist:
-                pass
-
-        players_list.append({
-            'id': str(p.id),
-            'name': p.display_name,
-            'isHost': p.is_host,
-            'isConnected': p.is_connected,
-            'completedLines': completed_lines,
-            'bingoCount': bingo_count
+    boards = {b.player_id: b for b in PlayerBoard.objects.filter(game=game)} if game else {}
+    players, grids = [], {}
+    host_id = ''
+    for player in room.players.order_by('turn_order', 'joined_at'):
+        pid = str(player.pk)
+        if player.is_host:
+            host_id = pid
+        board = boards.get(player.pk)
+        own = pid == str(viewer_id)
+        lines = board.completed_lines if board else []
+        players.append({
+            'id': pid, 'name': player.display_name, 'isHost': player.is_host,
+            'isConnected': player.is_connected, 'bingoCount': len(lines),
+            'completedLines': lines if own else [],
         })
+        if board:
+            grid = []
+            if own:
+                marked = set(board.marked_numbers)
+                grid = [[{'value': n, 'isMarked': n in marked} for n in row]
+                        for row in board.board_data]
+            grids[pid] = {'playerId': pid, 'grid': grid}
 
-    # Boards serialization
-    boards_data = {}
-    if game_session:
-        boards = PlayerBoard.objects.filter(game=game_session).select_related('player')
-        for b in boards:
-            if b.player.player_type == Player.PlayerType.COMPUTER and room.status == GameRoom.Status.ACTIVE:
-                grid = []
-            else:
-                marked_set = set(b.marked_numbers)
-                grid = []
-                for row in b.board_data:
-                    grid_row = []
-                    for val in row:
-                        grid_row.append({
-                            'value': val,
-                            'isMarked': val in marked_set
-                        })
-                    grid.append(grid_row)
-
-            boards_data[str(b.player_id)] = {
-                'playerId': str(b.player_id),
-                'grid': grid
-            }
-
-    # Game details
-    selected_numbers = []
-    current_turn_player_id = ""
-    winner_id = None
-    if game_session:
-        selected_numbers = game_session.selected_numbers
-        if game_session.current_turn_player_id:
-            current_turn_player_id = str(game_session.current_turn_player_id)
-        
-        winners = game_session.results.filter(
-            result_type__in=[GameResult.ResultType.WINNER, GameResult.ResultType.TIED_WINNER]
-        )
-        if winners.exists():
-            winner_id = str(winners.first().player_id)
-    else:
-        host = room.host_player
-        if host:
-            current_turn_player_id = str(host.id)
-
-    host = room.host_player
-    host_id = str(host.id) if host else ""
-
+    winners = []
+    if game and game.is_completed:
+        winners = [str(pk) for pk in game.results.filter(result_type__in=[
+            GameResult.ResultType.WINNER, GameResult.ResultType.TIED_WINNER
+        ]).order_by('player__turn_order').values_list('player_id', flat=True)]
     return {
-        'code': room.room_code,
-        'status': room.status,
-        'players': players_list,
-        'boards': boards_data,
-        'selectedNumbers': selected_numbers,
-        'currentTurnPlayerId': current_turn_player_id,
-        'winnerId': winner_id,
-        'hostId': host_id,
-        'createdAt': int(room.created_at.timestamp() * 1000)
+        'code': room.room_code, 'status': room.status, 'players': players,
+        'minPlayers': room.min_players,
+        'boards': grids, 'selectedNumbers': game.selected_numbers if game else [],
+        'currentTurnPlayerId': str(game.current_turn_player_id or '') if game else host_id,
+        'winnerId': winners[0] if winners else None, 'winnerIds': winners,
+        'hostId': host_id, 'createdAt': int(room.created_at.timestamp() * 1000),
     }

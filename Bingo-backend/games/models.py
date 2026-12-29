@@ -52,6 +52,10 @@ class GameSession(models.Model):
 
     class Meta:
         db_table = 'bingo_game_sessions'
+        constraints = [
+            models.UniqueConstraint(fields=['room'], condition=models.Q(status='ACTIVE'),
+                                    name='one_active_game_per_room'),
+        ]
         ordering = ['-started_at']
 
     def __str__(self):

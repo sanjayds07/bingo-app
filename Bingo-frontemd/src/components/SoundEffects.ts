@@ -14,6 +14,7 @@ class SoundEffects {
   // Soft beep when marking a number
   playMark() {
     try {
+      if (localStorage.getItem('bingo_muted') === 'true') return;
       this.init();
       if (!this.ctx) return;
       
@@ -40,6 +41,7 @@ class SoundEffects {
   // Upbeat arcade sound when completing a line
   playLineComplete() {
     try {
+      if (localStorage.getItem('bingo_muted') === 'true') return;
       this.init();
       if (!this.ctx) return;
       
@@ -74,6 +76,7 @@ class SoundEffects {
   // Triumphant win melody
   playVictory() {
     try {
+      if (localStorage.getItem('bingo_muted') === 'true') return;
       this.init();
       if (!this.ctx) return;
       
@@ -107,6 +110,7 @@ class SoundEffects {
   // Downbeat sound on losing or error
   playError() {
     try {
+      if (localStorage.getItem('bingo_muted') === 'true') return;
       this.init();
       if (!this.ctx) return;
       

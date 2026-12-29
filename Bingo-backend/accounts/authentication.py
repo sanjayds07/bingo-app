@@ -4,7 +4,7 @@ Guest Token Authentication for the Bingo Backend.
 Guest tokens are HMAC-SHA256 signed strings with the format:
     {player_id}:{timestamp}:{base64_hmac_signature}
 
-This allows stateless token verification without DB lookups for every request.
+After signature verification, authentication checks the stored token hash.
 The player's identity is embedded in the token and cryptographically verified.
 """
 
@@ -68,7 +68,7 @@ def verify_guest_token(token: str) -> str | None:
         # Check expiry
         expiry = settings.BINGO_SETTINGS.get('GUEST_TOKEN_EXPIRY_SECONDS', 604800)
         token_age = int(time.time()) - int(timestamp_str)
-        if token_age > expiry:
+        if not 0 <= token_age <= expiry:
             logger.warning('[Auth] Expired guest token for player_id=%s, age=%ds', player_id, token_age)
             return None
 
@@ -77,6 +77,12 @@ def verify_guest_token(token: str) -> str | None:
     except Exception as exc:
         logger.warning('[Auth] Token verification error: %s', exc)
         return None
+
+
+def token_matches(player, token):
+    return bool(player and player.guest_token_hash and hmac.compare_digest(
+        player.guest_token_hash, hashlib.sha256(token.encode()).hexdigest()
+    ))
 
 
 class GuestUser:
@@ -141,6 +147,8 @@ class GuestTokenAuthentication(BaseAuthentication):
             return None
 
         user = GuestUser(player_id=player_id)
+        if not token_matches(user.player, token):
+            return None
         return (user, token)
 
     def authenticate_header(self, request):

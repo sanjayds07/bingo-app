@@ -63,7 +63,7 @@ def test_computer_board_hidden_during_active_play():
     comp_id = data['opponent']['id']
 
     # Directly verify room serialization service hides the COMPUTER board grid
-    serialized = serialize_game_room(room)
+    serialized = serialize_game_room(room, human_id)
     assert len(serialized['boards'][human_id]['grid']) == 5  # Human grid visible
     assert len(serialized['boards'][comp_id]['grid']) == 0   # Computer grid hidden!
 

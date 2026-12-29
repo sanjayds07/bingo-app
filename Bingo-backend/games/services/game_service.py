@@ -62,9 +62,12 @@ def start_game(room: GameRoom) -> GameSession:
     Returns:
         GameSession: The newly created active game session
     """
+    from rooms.services import validate_min_players
+    room = GameRoom.objects.select_for_update().get(pk=room.pk)
     if room.status != GameRoom.Status.WAITING:
         raise RoomNotWaiting()
 
+    validate_min_players(room)
     players = list(room.players.all())
 
     # Create the game session
@@ -129,6 +132,10 @@ def start_rematch(room: GameRoom) -> GameSession:
         GameSession: The new game session
     """
     # Reset room to WAITING first, then re-use start_game
+    from config.errors import BingoAPIError
+    room = GameRoom.objects.select_for_update().get(pk=room.pk)
+    if room.status != GameRoom.Status.COMPLETED:
+        raise BingoAPIError('REMATCH_UNAVAILABLE', 'Finish the current game before restarting.')
     room.status = GameRoom.Status.WAITING
     room.started_at = None
     room.completed_at = None
@@ -280,7 +287,7 @@ def select_number(game_id: str, player: Player, number: int) -> dict:
     """
     # ── 1. Lock the game session ──────────────────────────────────────────────
     try:
-        game = GameSession.objects.select_for_update().select_related(
+        game = GameSession.objects.select_for_update(of=('self',)).select_related(
             'room', 'current_turn_player'
         ).get(id=game_id)
     except GameSession.DoesNotExist:
@@ -301,7 +308,7 @@ def select_number(game_id: str, player: Player, number: int) -> dict:
         raise NotYourTurn()
 
     # ── 5. Validate number range ──────────────────────────────────────────────
-    if not isinstance(number, int) or number < 1 or number > 25:
+    if type(number) is not int or number < 1 or number > 25:
         raise InvalidNumber()
 
     # ── 6. Check number not already selected ─────────────────────────────────
@@ -554,32 +561,39 @@ def get_active_game(room: GameRoom) -> GameSession | None:
 
 
 def _send_game_update(room_code: str, payload: dict):
-    """Send game update to all WebSocket clients in the room."""
+    """Signal a refresh. Never put private boards in group messages."""
     from channels.layers import get_channel_layer
     from asgiref.sync import async_to_sync
-    from rooms.models import GameRoom
-    from rooms.services import serialize_game_room
-
-    channel_layer = get_channel_layer()
-    if not channel_layer:
-        return
-
     try:
-        room = GameRoom.objects.prefetch_related('players').get(room_code=room_code)
-        serialized_room = serialize_game_room(room)
+        layer = get_channel_layer()
+        if layer:
+            async_to_sync(layer.group_send)(f'game_{room_code}', {'type': 'room.refresh'})
+    except Exception:
+        logger.exception('Failed to notify room %s', room_code)
 
-        group_name = f'game_{room_code}'
-        async_to_sync(channel_layer.group_send)(
-            group_name,
-            {
-                'type': 'game.event',
-                'event': {
-                    'type': 'ROOM_UPDATED',
-                    'payload': {
-                        'room': serialized_room,
-                    }
-                }
-            }
-        )
-    except Exception as exc:
-        logger.error('[WS] Failed to broadcast game update: %s', exc)
+
+@transaction.atomic
+def advance_disconnected_turn(room_id):
+    """A connected client's heartbeat can release a stalled multiplayer turn."""
+    from datetime import timedelta
+    from django.conf import settings
+
+    cutoff = timezone.now() - timedelta(
+        seconds=settings.BINGO_SETTINGS['DISCONNECTED_PLAYER_SKIP_SECONDS']
+    )
+    game = GameSession.objects.select_for_update(of=('self',)).filter(
+        room_id=room_id, status=GameSession.Status.ACTIVE,
+        room__game_mode=GameRoom.GameMode.MULTIPLAYER,
+        current_turn_player__is_connected=False,
+        current_turn_player__last_seen_at__lte=cutoff,
+    ).first()
+    if not game:
+        return
+    current = game.current_turn_player
+    if current.is_connected or current.last_seen_at > cutoff:
+        return
+    following = get_next_player(game, current)
+    if following and following.pk != current.pk:
+        game.current_turn_player = following
+        game.save(update_fields=['current_turn_player'])
+        transaction.on_commit(lambda: _send_game_update(game.room.room_code, {}))

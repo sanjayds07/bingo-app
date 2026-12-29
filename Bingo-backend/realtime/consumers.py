@@ -24,7 +24,11 @@ Outgoing events (broadcast to room group):
 import json
 import logging
 
-from asgiref.sync import sync_to_async
+from channels.db import database_sync_to_async as sync_to_async
+from config.errors import BingoAPIError
+from accounts.authentication import token_matches
+from urllib.parse import parse_qs
+from time import monotonic
 from channels.generic.websocket import AsyncWebsocketConsumer
 
 from accounts.authentication import verify_guest_token
@@ -81,7 +85,7 @@ class GameConsumer(AsyncWebsocketConsumer):
 
         # ── Load and validate player ──────────────────────────────────────────
         player = await self._load_player(player_id)
-        if not player:
+        if not token_matches(player, token):
             logger.warning('[WS] Connection rejected: player not found, player_id=%s', player_id)
             await self.close(code=4003)
             return
@@ -94,6 +98,9 @@ class GameConsumer(AsyncWebsocketConsumer):
             await self.close(code=4003)
             return
 
+        self.token = token
+        self.window = monotonic()
+        self.frames = 0
         self.player = player
         self.player_id = str(player.id)
 
@@ -160,7 +167,7 @@ class GameConsumer(AsyncWebsocketConsumer):
                 self.player.display_name, self.room_code, count
             )
 
-    async def receive(self, text_data):
+    async def receive(self, text_data=None, bytes_data=None):
         """
         Handle incoming WebSocket message from client.
 
@@ -168,15 +175,34 @@ class GameConsumer(AsyncWebsocketConsumer):
         - select_number: player selects a number
         - ping: keep-alive
         """
+        now = monotonic()
+        if now - self.window >= 1:
+            self.frames = 0
+            self.window = now
+        self.frames += 1
+        if self.frames > 20:
+            await self.close(code=1008)
+            return
+        if not verify_guest_token(self.token):
+            await self.close(code=4001)
+            return
+        if not text_data or len(text_data) > 2048:
+            await self._send_error('INVALID_JSON', 'Send a small JSON object.')
+            return
         try:
             data = json.loads(text_data)
-        except (json.JSONDecodeError, TypeError):
+            if not isinstance(data, dict):
+                raise TypeError
+        except (ValueError, TypeError, RecursionError):
             await self._send_error('INVALID_JSON', 'Invalid JSON message.')
             return
 
         msg_type = data.get('type')
 
         if msg_type == 'ping':
+            if not await sync_to_async(self._heartbeat)():
+                await self.close(code=4003)
+                return
             await self._send_json(build_pong_event())
             return
 
@@ -193,7 +219,7 @@ class GameConsumer(AsyncWebsocketConsumer):
             return
 
         number = data.get('number')
-        if not isinstance(number, int) or not (1 <= number <= 25):
+        if type(number) is not int or not (1 <= number <= 25):
             await self._send_error('INVALID_NUMBER', 'Number must be between 1 and 25.')
             return
 
@@ -206,7 +232,7 @@ class GameConsumer(AsyncWebsocketConsumer):
         # Call the service (runs in a thread pool to avoid blocking event loop)
         try:
             await sync_to_async(self._select_number_sync)(str(game.id), number)
-        except Exception as exc:
+        except BingoAPIError as exc:
             # Business logic errors → send to this player only
             error_code = getattr(exc, 'default_code', 'GAME_ERROR')
             error_msg = str(getattr(exc, 'message', exc))
@@ -216,11 +242,33 @@ class GameConsumer(AsyncWebsocketConsumer):
                 self.player.display_name, number, error_code
             )
 
+        except Exception:
+            logger.exception('Move failed in room %s', self.room_code)
+            await self._send_error('GAME_ERROR', 'Move failed. Please retry.')
+
+    def _heartbeat(self):
+        from games.services.game_service import advance_disconnected_turn
+        player = self.player.__class__.objects.filter(pk=self.player_id).first()
+        if not token_matches(player, self.token):
+            return False
+        if self.player.room.game_mode == 'VS_COMPUTER':
+            # Resume a missed bot move after a server restart.
+            from games.services.game_service import get_active_game
+            from games.services.computer_player_service import trigger_computer_move_async
+            game = get_active_game(self.player.room)
+            if game and game.current_turn_player_id != player.pk:
+                trigger_computer_move_async(str(game.pk))
+        else:
+            advance_disconnected_turn(player.room_id)
+        return True
+
     def _select_number_sync(self, game_id: str, number: int):
         """Synchronous wrapper — runs in thread pool via sync_to_async."""
         from games.services.game_service import select_number
         # Refresh player from DB to get latest state
         player = self.player.__class__.objects.get(id=self.player_id)
+        if not token_matches(player, self.token):
+            raise BingoAPIError('UNAUTHORIZED', 'Your session has ended.')
         select_number(game_id, player, number)
 
     def _get_active_game(self):
@@ -234,6 +282,9 @@ class GameConsumer(AsyncWebsocketConsumer):
             return None
 
     # ── Channel Layer Event Handlers ──────────────────────────────────────────
+
+    async def room_refresh(self, event):
+        await self._send_current_state()
 
     async def game_event(self, event):
         """
@@ -249,9 +300,9 @@ class GameConsumer(AsyncWebsocketConsumer):
         key = PRESENCE_KEY.format(room_code=self.room_code, player_id=self.player_id)
         try:
             from django.core.cache import cache
-            count = await sync_to_async(cache.get)(key, 0)
-            count += 1
-            await sync_to_async(cache.set)(key, count, PRESENCE_TTL)
+            await sync_to_async(cache.add)(key, 0, PRESENCE_TTL)
+            count = await sync_to_async(cache.incr)(key)
+            await sync_to_async(cache.touch)(key, PRESENCE_TTL)
             return count
         except Exception as exc:
             logger.warning('[WS] Presence increment failed: %s', exc)
@@ -262,13 +313,7 @@ class GameConsumer(AsyncWebsocketConsumer):
         key = PRESENCE_KEY.format(room_code=self.room_code, player_id=self.player_id)
         try:
             from django.core.cache import cache
-            count = await sync_to_async(cache.get)(key, 1)
-            count = max(0, count - 1)
-            if count == 0:
-                await sync_to_async(cache.delete)(key)
-            else:
-                await sync_to_async(cache.set)(key, count, PRESENCE_TTL)
-            return count
+            return max(0, await sync_to_async(cache.decr)(key))
         except Exception as exc:
             logger.warning('[WS] Presence decrement failed: %s', exc)
             return 0
@@ -289,36 +334,28 @@ class GameConsumer(AsyncWebsocketConsumer):
     async def _send_current_state(self):
         """Send the current game/lobby state to the connecting player."""
         try:
-            room = await sync_to_async(self._get_room_sync)()
-            if room:
-                from rooms.services import serialize_game_room
-                serialized = await sync_to_async(serialize_game_room)(room)
-                await self._send_json({
-                    'type': 'ROOM_UPDATED',
-                    'payload': {
-                        'room': serialized,
-                    }
-                })
-        except Exception as exc:
-            logger.warning('[WS] Failed to send game state: %s', exc)
+            serialized = await sync_to_async(self._snapshot)()
+            if serialized is None:
+                await self.close(code=4003)
+                return
+            await self._send_json({'type': 'ROOM_UPDATED', 'payload': {'room': serialized}})
+        except Exception:
+            logger.exception('Snapshot failed for room %s', self.room_code)
+            await self.close(code=1011)
 
-    def _get_room_sync(self):
-        """Synchronous: get current room."""
-        from rooms.models import GameRoom
-        try:
-            return GameRoom.objects.get(room_code=self.room_code)
-        except GameRoom.DoesNotExist:
+    def _snapshot(self):
+        """Load membership and state in a single database worker call."""
+        from rooms.models import Player
+        from rooms.services import serialize_game_room
+        player = Player.objects.select_related('room').filter(pk=self.player_id).first()
+        if not verify_guest_token(self.token) or not token_matches(player, self.token):
             return None
-
-    # ── Utility ───────────────────────────────────────────────────────────────
+        return serialize_game_room(player.room, self.player_id)
 
     def _get_token_from_scope(self) -> str | None:
         """Extract guest token from WebSocket query string."""
-        query_string = self.scope.get('query_string', b'').decode('utf-8')
-        for part in query_string.split('&'):
-            if part.startswith('token='):
-                return part[len('token='):]
-        return None
+        query = self.scope.get('query_string', b'').decode('ascii', errors='replace')
+        return parse_qs(query).get('token', [None])[0]
 
     async def _load_player(self, player_id: str):
         """Load player from DB asynchronously."""

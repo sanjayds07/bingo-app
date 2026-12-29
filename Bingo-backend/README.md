@@ -9,14 +9,14 @@ Production-ready, highly scalable, and secure real-time server-authoritative bac
 * **Server-Authoritative Game State**: Game board generation, line completion tracking, progress tracking, and winner decisions are executed strictly on the server side.
 * **Race Condition Prevention**: Database transactions are synchronized using atomic row-level locks (`select_for_update`) during number selection to ensure perfect turn and move sequencing.
 * **Simultaneous Winner Logic**: Supports tied games natively by declaring all users completing BINGO on the same number call as `TIED_WINNER`.
-* **Stateless Guest Tokens**: Custom HMAC-signed tokens provide instant guest participation without database overhead on every HTTP/WebSocket authentication check.
+* **Guest tokens** are signed, expire, and must match the stored player token hash.
 * **Multi-Tab Resiliency**: Redis presence tracking prevents player disconnection when opening multiple browser tabs or during rapid page refresh.
 
 ---
 
 ## 🛠️ Technology Stack
 
-* **Core**: Python 3.11, Django 4.2
+* **Core**: Python 3.11, Django 5.2
 * **APIs**: Django REST Framework (DRF)
 * **Real-time**: Django Channels & WebSockets
 * **Message Broker / Presence**: Redis

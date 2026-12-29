@@ -71,7 +71,7 @@ def get_next_player(
         idx = (current_idx + offset) % n
         candidate = players[idx]
 
-        if candidate.is_connected:
+        if game_session.room.game_mode == 'VS_COMPUTER' or candidate.is_connected:
             return candidate
 
         # If disconnected, check if they're within skip timeout

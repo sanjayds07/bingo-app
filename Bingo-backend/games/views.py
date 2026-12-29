@@ -143,7 +143,7 @@ class StartGuestGameView(APIView):
             }
 
         # Also return room info so the frontend receives it
-        serialized_room = serialize_game_room(game.room)
+        serialized_room = serialize_game_room(game.room, player.pk)
 
         return Response({
             'success': True,

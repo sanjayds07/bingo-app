@@ -28,17 +28,40 @@ env = environ.Env(
 environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
 
 # ── Security ──────────────────────────────────────────────────────────────────
-SECRET_KEY = env('SECRET_KEY', default='django-insecure-production-must-override-this-secret-key-12345')
+import sys
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
+
+IS_TESTING = 'test' in sys.argv or 'pytest' in sys.modules
 DEBUG = env('DEBUG')
+SECRET_KEY = os.environ.get('SECRET_KEY', '')
+if SECRET_KEY in ('', 'your-very-long-random-django-secret-key-here',
+                  'django-insecure-production-must-override-this-secret-key-12345'):
+    if not (DEBUG or IS_TESTING):
+        raise ImproperlyConfigured('Set a private SECRET_KEY before starting Bingo.')
+    SECRET_KEY = get_random_secret_key()
+
 ALLOWED_HOSTS = env('ALLOWED_HOSTS')
+BINGO_PRODUCTION = env.bool('BINGO_PRODUCTION', default=False)
+if BINGO_PRODUCTION:
+    if DEBUG or '*' in ALLOWED_HOSTS or len(SECRET_KEY) < 50:
+        raise ImproperlyConfigured('Production requires DEBUG=False, explicit hosts and a strong SECRET_KEY.')
+    SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r"^api/ready/$"]
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = env.bool('HSTS_INCLUDE_SUBDOMAINS', default=False)
+    SECURE_HSTS_PRELOAD = env.bool('HSTS_PRELOAD', default=False)
+    if env.bool('TRUST_HTTPS_PROXY', default=False):
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 # Render deployment environments set RENDER_EXTERNAL_HOSTNAME automatically
 RENDER_EXTERNAL_HOSTNAME = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
 if RENDER_EXTERNAL_HOSTNAME:
     ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
 
-if DEBUG and '*' not in ALLOWED_HOSTS:
-    ALLOWED_HOSTS.append('*')
+
 
 # ── Application Definition ────────────────────────────────────────────────────
 DJANGO_APPS = [
@@ -101,16 +124,15 @@ WSGI_APPLICATION = 'config.wsgi.application'
 ASGI_APPLICATION = 'config.asgi.application'
 
 # Detect if running under tests
-import sys
-IS_TESTING = 'test' in sys.argv or any('pytest' in arg for arg in sys.argv)
+
 USE_SQLITE = env.bool('USE_SQLITE', default=True)
 
 # ── Database — PostgreSQL / SQLite Fallback ────────────────────────────────────
-if IS_TESTING or USE_SQLITE:
+if USE_SQLITE or (IS_TESTING and not env.bool('TEST_POSTGRES', default=False)):
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
+            'NAME': os.environ.get('BINGO_SQLITE_PATH', BASE_DIR / 'db.sqlite3'),
         }
     }
 else:
@@ -130,7 +152,7 @@ else:
                 'PASSWORD': env('DB_PASSWORD', default='bingo_password'),
                 'HOST': env('DB_HOST', default='localhost'),
                 'PORT': env('DB_PORT', default='5432'),
-                'CONN_MAX_AGE': 60,
+                'CONN_MAX_AGE': 0,
                 'OPTIONS': {
                     'connect_timeout': 10,
                 },
@@ -140,7 +162,8 @@ else:
 # ── Redis / InMemory Channels ─────────────────────────────────────────────────
 REDIS_URL = env('REDIS_URL', default='redis://localhost:6379/0')
 
-if IS_TESTING or USE_SQLITE:
+USE_REDIS = env.bool('USE_REDIS', default=not USE_SQLITE)
+if IS_TESTING or not USE_REDIS:
     CHANNEL_LAYERS = {
         'default': {
             'BACKEND': 'channels.layers.InMemoryChannelLayer',
@@ -168,7 +191,8 @@ else:
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': REDIS_URL,
             'OPTIONS': {
-                'db': '1',  # Use db 1 for Django cache, db 0 for channels
+                'socket_connect_timeout': 3,
+                'socket_timeout': 3,
             },
         }
     }
@@ -212,13 +236,18 @@ SIMPLE_JWT = {
 
 # ── CORS & CSRF ───────────────────────────────────────────────────────────────
 CORS_ALLOWED_ORIGINS = env.list('CORS_ALLOWED_ORIGINS', default=['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173', 'http://127.0.0.1:5173'])
-CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_ALL_ORIGINS = DEBUG  # Allow all in debug mode
+CORS_ALLOW_CREDENTIALS = not BINGO_PRODUCTION
+CORS_ALLOW_ALL_ORIGINS = False
 CSRF_TRUSTED_ORIGINS = env.list('CSRF_TRUSTED_ORIGINS', default=['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000', 'http://127.0.0.1:3000'])
 
 if RENDER_EXTERNAL_HOSTNAME:
     CSRF_TRUSTED_ORIGINS.append(f'https://{RENDER_EXTERNAL_HOSTNAME}')
-    CSRF_TRUSTED_ORIGINS.append(f'http://{RENDER_EXTERNAL_HOSTNAME}')
+
+if BINGO_PRODUCTION:
+    CORS_ALLOWED_ORIGINS = env.list('CORS_ALLOWED_ORIGINS', default=[])
+    CSRF_TRUSTED_ORIGINS = env.list('CSRF_TRUSTED_ORIGINS', default=[])
+    if USE_SQLITE or not USE_REDIS:
+        raise ImproperlyConfigured('Production requires PostgreSQL and Redis.')
 
 # ── Password Validation ───────────────────────────────────────────────────────
 AUTH_PASSWORD_VALIDATORS = [
@@ -240,10 +269,11 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 STATICFILES_DIRS = [
     BASE_DIR.parent / 'Bingo-frontemd' / 'dist',
 ]
-if DEBUG:
-    STATICFILES_STORAGE = 'django.contrib.staticfiles.storage.StaticFilesStorage'
-else:
-    STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+if not DEBUG:
+    STORAGES = {
+        'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+        'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+    }
 
 # ── Default Primary Key ───────────────────────────────────────────────────────
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
@@ -254,11 +284,14 @@ BINGO_SETTINGS = {
     'MAX_PLAYERS_PER_ROOM': env('MAX_PLAYERS_PER_ROOM'),
     'DISCONNECTED_PLAYER_SKIP_SECONDS': env('DISCONNECTED_PLAYER_SKIP_SECONDS'),
     'ROOM_EXPIRY_MINUTES': env('ROOM_EXPIRY_MINUTES'),
-    'GUEST_TOKEN_SECRET': env('GUEST_TOKEN_SECRET', default=SECRET_KEY),
+    'GUEST_TOKEN_SECRET': os.environ.get('GUEST_TOKEN_SECRET', SECRET_KEY),
     'GUEST_TOKEN_EXPIRY_SECONDS': env('GUEST_TOKEN_EXPIRY_SECONDS'),
 }
 
 # ── Logging ───────────────────────────────────────────────────────────────────
+if BINGO_SETTINGS['GUEST_TOKEN_SECRET'] in ('', 'your-guest-token-hmac-secret-here'):
+    BINGO_SETTINGS['GUEST_TOKEN_SECRET'] = SECRET_KEY
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,

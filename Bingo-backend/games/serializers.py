@@ -62,7 +62,9 @@ class SelectNumberSerializer(serializers.Serializer):
 
 class StartGuestGameSerializer(serializers.Serializer):
     display_name = serializers.CharField(min_length=2, max_length=32)
-    game_mode = serializers.ChoiceField(choices=['VS_COMPUTER', 'MULTIPLAYER'])
+    game_mode = serializers.ChoiceField(choices=['VS_COMPUTER'])
 
     def validate_display_name(self, value):
+        if value.strip().casefold() == 'computer':
+            raise serializers.ValidationError('Choose a different name for computer mode.')
         return value.strip()

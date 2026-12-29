@@ -175,3 +175,13 @@ class TestStartGame(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()['error']['code'], 'INSUFFICIENT_PLAYERS')
+
+    def test_host_leaving_transfers_lobby(self):
+        url = f'/api/rooms/{self.room_code}/'
+        result = self.client.post(url + 'leave/', HTTP_AUTHORIZATION=f'GuestToken {self.host_token}')
+        self.assertEqual(result.status_code, 200)
+        response = self.client.get(url, HTTP_AUTHORIZATION=f'GuestToken {self.player_token}')
+        players = response.json()['room']['players']
+        self.assertEqual(len(players), 1)
+        self.assertTrue(players[0]['isHost'])
+        self.assertEqual(self.client.get(url, HTTP_AUTHORIZATION=f'GuestToken {self.host_token}').status_code, 401)

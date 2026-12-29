@@ -17,7 +17,26 @@ def health_check(request):
     })
 
 
+def readiness(request):
+    from django.conf import settings
+    from django.db import connection
+    from django.core.cache import cache
+    from django.utils.cache import add_never_cache_headers
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT 1 FROM bingo_game_sessions LIMIT 1')
+        if settings.USE_REDIS:
+            cache.get('bingo:health')
+        response = JsonResponse({'status': 'ready'})
+    except Exception:
+        response = JsonResponse({'status': 'unavailable'}, status=503)
+    add_never_cache_headers(response)
+    return response
+
+
 urlpatterns = [
+    path('api/ready/', readiness, name='readiness'),
     # Admin
     path('admin/', admin.site.urls),
 

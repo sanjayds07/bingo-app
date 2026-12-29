@@ -1,4 +1,5 @@
 from django.contrib.auth import authenticate
+from django.db import IntegrityError, transaction
 from django.contrib.auth.models import User
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -44,7 +45,11 @@ class RegisterView(APIView):
         email = serializer.validated_data['email']
         password = serializer.validated_data['password']
 
-        user = User.objects.create_user(username=username, email=email, password=password)
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(username=username, email=email, password=password)
+        except IntegrityError:
+            return Response({'message': 'Username unavailable.'}, status=status.HTTP_400_BAD_REQUEST)
         refresh = RefreshToken.for_user(user)
 
         return Response({
@@ -69,7 +74,7 @@ class LoginView(APIView):
 
         try:
             user_obj = User.objects.get(email__iexact=email)
-        except User.DoesNotExist:
+        except (User.DoesNotExist, User.MultipleObjectsReturned):
             return Response({'message': 'Invalid email or password.'}, status=status.HTTP_400_BAD_REQUEST)
 
         user = authenticate(username=user_obj.username, password=password)

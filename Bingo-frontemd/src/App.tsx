@@ -6,14 +6,15 @@ import WaitingView from './components/WaitingView';
 import GameView from './components/GameView';
 import WinnerView from './components/WinnerView';
 import { sfx } from './components/SoundEffects';
-import { WifiOff, RefreshCw } from 'lucide-react';
+import { CircleHelp, Volume2, VolumeX, X } from 'lucide-react';
 
 export default function App() {
   // ── Auth State ────────────────────────────────────────────────────────────────
   const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
     try {
       const cached = localStorage.getItem('bingo_authUser');
-      return cached ? JSON.parse(cached) : null;
+      const user = cached ? JSON.parse(cached) : null;
+      return typeof user?.username === 'string' && user.username.trim() ? user : null;
     } catch {
       return null;
     }
@@ -25,24 +26,43 @@ export default function App() {
   });
   const [roomCodeInput, setRoomCodeInput] = useState<string>('');
   const [playerId, setPlayerId] = useState<string>(() => {
-    return localStorage.getItem('bingo_playerId') || '';
+    return sessionStorage.getItem('bingo_playerId') || '';
   });
   const [room, setRoom] = useState<GameRoom | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
   const [error, setError] = useState<string | null>(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
 
+  const rules = useRef<HTMLDialogElement>(null);
+  const [muted,setMuted] = useState(() => localStorage.getItem('bingo_muted')==='true');
+  const [sending,setSending] = useState(false);
+  const moveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearMove = () => {
+    if (moveTimeout.current) clearTimeout(moveTimeout.current);
+    moveTimeout.current = null;
+    setSending(false);
+  };
+  const failures = useRef(0);
+  const pending = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const lastMessage = useRef(0);
   const pingIntervalRef = useRef<any>(null);
   const reconnectTimeoutRef = useRef<any>(null);
 
   // Auto-reconnect on mount if we had an active session
   useEffect(() => {
-    const cachedRoom = localStorage.getItem('bingo_roomCode');
-    const cachedToken = localStorage.getItem('bingo_guestToken');
-    const cachedPlayerId = localStorage.getItem('bingo_playerId');
+    // Migrate a pre-upgrade room once, then keep independent tabs isolated.
+    for (const key of ['bingo_roomCode', 'bingo_guestToken', 'bingo_playerId']) {
+      const old = localStorage.getItem(key);
+      if (old && !sessionStorage.getItem(key)) sessionStorage.setItem(key, old);
+      localStorage.removeItem(key);
+    }
+    const cachedRoom = sessionStorage.getItem('bingo_roomCode');
+    const cachedToken = sessionStorage.getItem('bingo_guestToken');
+    const cachedPlayerId = sessionStorage.getItem('bingo_playerId');
 
-    if (cachedRoom && cachedToken && cachedPlayerId) {
+    if (authUser && cachedRoom && cachedToken && cachedPlayerId) {
+      setPlayerId(cachedPlayerId);
       setIsReconnecting(true);
       connectAndJoin(cachedRoom, cachedToken, cachedPlayerId);
     }
@@ -58,6 +78,7 @@ export default function App() {
   }, [authUser]);
 
   const cleanupWebSocket = () => {
+    clearMove();
     if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
     if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
     if (wsRef.current) {
@@ -73,7 +94,9 @@ export default function App() {
   const setupPing = (socket: WebSocket) => {
     if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
     pingIntervalRef.current = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) {
+      if (Date.now() - lastMessage.current > 45000) {
+        socket.close();
+      } else if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: 'ping' }));
       }
     }, 15000);
@@ -90,34 +113,48 @@ export default function App() {
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     // Use proxy route to point directly to backend Channels routing /ws/games/{code}/
-    const wsUrl = `${protocol}//${window.location.host}/ws/games/${targetRoomCode}/?token=${guestToken}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws/games/${targetRoomCode}/?token=${encodeURIComponent(guestToken)}`;
     const socket = new WebSocket(wsUrl);
+    const initialTimeout = window.setTimeout(() => socket.close(), 15000);
     wsRef.current = socket;
 
     socket.onopen = () => {
       setConnectionStatus('connected');
-      setIsReconnecting(false);
+      lastMessage.current = Date.now();
       setupPing(socket);
     };
 
     socket.onmessage = (event) => {
       try {
+        lastMessage.current = Date.now();
         const message = JSON.parse(event.data);
         const { type, payload } = message;
 
         switch (type) {
           case 'ROOM_UPDATED': {
             const { room: updatedRoom } = payload;
+            clearTimeout(initialTimeout);
+            clearMove();
+            failures.current = 0;
+            setIsReconnecting(false);
+            setPlayerId(assignedPlayerId);
             setRoom(updatedRoom);
             setError(null);
             break;
           }
+          case 'connection_status':
+            setRoom(previous => previous && ({
+              ...previous,
+              players: previous.players.map(p => p.id === message.player_id
+                ? { ...p, isConnected: message.is_connected } : p),
+            }));
+            break;
           case 'error': {
+            clearMove();
             setError(message.error?.message || 'A game error occurred.');
             sfx.playError();
             setIsReconnecting(false);
-            setConnectionStatus('disconnected');
-            if (!room) cleanupSessionCache();
+
             break;
           }
           case 'pong':
@@ -128,15 +165,20 @@ export default function App() {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = event => {
+      clearTimeout(initialTimeout);
+      clearInterval(pingIntervalRef.current);
       setConnectionStatus('disconnected');
-      const cachedRoom = localStorage.getItem('bingo_roomCode');
-      const cachedToken = localStorage.getItem('bingo_guestToken');
-      if (cachedRoom && cachedToken) {
-        reconnectTimeoutRef.current = setTimeout(() => {
-          connectAndJoin(cachedRoom, cachedToken, assignedPlayerId);
-        }, 3000);
+      if (event.code === 4001 || event.code === 4003 || ++failures.current > 5) {
+        if (event.code === 4001 || event.code === 4003) cleanupSessionCache();
+        setRoom(null);
+        setIsReconnecting(false);
+        setError('Could not reconnect. Reload to retry or join another room.');
+        return;
       }
+      reconnectTimeoutRef.current = setTimeout(() => {
+        connectAndJoin(targetRoomCode, guestToken, assignedPlayerId);
+      }, Math.min(1000 * 2 ** (failures.current - 1), 8000));
     };
 
     socket.onerror = (err) => {
@@ -146,13 +188,14 @@ export default function App() {
   };
 
   const cleanupSessionCache = () => {
-    localStorage.removeItem('bingo_roomCode');
-    localStorage.removeItem('bingo_playerId');
-    localStorage.removeItem('bingo_guestToken');
+    sessionStorage.removeItem('bingo_roomCode');
+    sessionStorage.removeItem('bingo_playerId');
+    sessionStorage.removeItem('bingo_guestToken');
   };
 
   // ── Auth Handlers ─────────────────────────────────────────────────────────────
   const handleAuthSuccess = (user: AuthUser) => {
+    setError(null);
     setAuthUser(user);
     setPlayerName(user.username);
     localStorage.setItem('bingo_authUser', JSON.stringify(user));
@@ -166,12 +209,15 @@ export default function App() {
       username: nickname,
       isGuest: true,
     };
+    setError(null);
     setAuthUser(guestUser);
+    localStorage.setItem('bingo_authUser', JSON.stringify(guestUser));
     setPlayerName(nickname);
     localStorage.setItem('bingo_playerName', nickname);
   };
 
   const handleLogout = () => {
+    if (pending.current) return;
     cleanupWebSocket();
     cleanupSessionCache();
     localStorage.removeItem('bingo_authUser');
@@ -183,242 +229,158 @@ export default function App() {
   };
 
   // ── Game Action Handlers ──────────────────────────────────────────────────────
-  const handleCreateRoom = async () => {
+  const enterRoom = async (path: string, extra: Record<string, string> = {}) => {
+    if (pending.current) return;
+    pending.current = true;
     setError(null);
     setConnectionStatus('connecting');
     try {
-      const res = await fetch('/api/rooms/create/', {
+      const res = await fetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ display_name: playerName }),
+        body: JSON.stringify({ display_name: playerName.trim(), ...extra }),
+        signal: AbortSignal.timeout(15000),
       });
       const data = await res.json();
-      if (data.success) {
-        const { room: newRoom, player: newPlayer, guest_token } = data;
-        setRoom(newRoom);
-        setPlayerId(newPlayer.id);
-        localStorage.setItem('bingo_roomCode', newRoom.code);
-        localStorage.setItem('bingo_playerId', newPlayer.id);
-        localStorage.setItem('bingo_guestToken', guest_token);
-        localStorage.setItem('bingo_playerName', playerName);
-        connectAndJoin(newRoom.code, guest_token, newPlayer.id);
-      } else {
-        setError(data.error?.message || 'Failed to create room.');
+      if (!res.ok || !data.success) {
+        setError(data.error?.message || 'Could not enter the room.');
         setConnectionStatus('disconnected');
         sfx.playError();
+        return;
       }
-    } catch (err) {
+      const { room: joined, player, guest_token } = data;
+      if (authUser?.isGuest) {
+        const guest = {...authUser, username: playerName.trim()};
+        setAuthUser(guest);
+        localStorage.setItem('bingo_authUser', JSON.stringify(guest));
+      }
+      setRoom(joined);
+      setPlayerId(player.id);
+      sessionStorage.setItem('bingo_roomCode', joined.code);
+      sessionStorage.setItem('bingo_playerId', player.id);
+      sessionStorage.setItem('bingo_guestToken', guest_token);
+      localStorage.setItem('bingo_playerName', playerName.trim());
+      failures.current = 0;
+      connectAndJoin(joined.code, guest_token, player.id);
+    } catch {
       setError('Connection error. Please try again.');
       setConnectionStatus('disconnected');
       sfx.playError();
+    } finally {
+      pending.current = false;
     }
   };
 
-  const handleJoinRoom = async () => {
-    if (!roomCodeInput.trim()) return;
+  const handleCreateRoom = () => enterRoom('/api/rooms/create/');
+  const handleJoinRoom = () => enterRoom('/api/rooms/join/', {
+    room_code: roomCodeInput.trim().toUpperCase(),
+  });
+  const handleStartVsComputer = () => enterRoom('/api/games/guest/start/', {
+    game_mode: 'VS_COMPUTER',
+  });
+
+  const roomAction = async (action: 'start' | 'play-again') => {
+    if (!room || pending.current || connectionStatus !== 'connected') return;
+    pending.current = true;
+    setSending(true);
     setError(null);
-    setConnectionStatus('connecting');
     try {
-      const res = await fetch('/api/rooms/join/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          room_code: roomCodeInput.trim().toUpperCase(),
-          display_name: playerName,
-        }),
+      const response = await fetch(`/api/rooms/${room.code}/${action}/`, {
+        method:'POST',
+        headers: {Authorization: 'GuestToken ' + sessionStorage.getItem('bingo_guestToken')},
+        signal:AbortSignal.timeout(12000),
       });
-      const data = await res.json();
-      if (data.success) {
-        const { room: joinedRoom, player: newPlayer, guest_token } = data;
-        setRoom(joinedRoom);
-        setPlayerId(newPlayer.id);
-        localStorage.setItem('bingo_roomCode', joinedRoom.code);
-        localStorage.setItem('bingo_playerId', newPlayer.id);
-        localStorage.setItem('bingo_guestToken', guest_token);
-        localStorage.setItem('bingo_playerName', playerName);
-        connectAndJoin(joinedRoom.code, guest_token, newPlayer.id);
-      } else {
-        setError(data.error?.message || 'Failed to join room.');
-        setConnectionStatus('disconnected');
-        sfx.playError();
-      }
-    } catch (err) {
-      setError('Connection error. Please try again.');
-      setConnectionStatus('disconnected');
-      sfx.playError();
-    }
-  };
-
-  const handleStartVsComputer = async () => {
-    setError(null);
-    setConnectionStatus('connecting');
-    try {
-      const res = await fetch('/api/games/guest/start/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          display_name: playerName,
-          game_mode: 'VS_COMPUTER',
-        }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        const { room: newRoom, player: newPlayer, guest_token } = data;
-        setRoom(newRoom);
-        setPlayerId(newPlayer.id);
-        localStorage.setItem('bingo_roomCode', newRoom.code);
-        localStorage.setItem('bingo_playerId', newPlayer.id);
-        localStorage.setItem('bingo_guestToken', guest_token);
-        localStorage.setItem('bingo_playerName', playerName);
-        connectAndJoin(newRoom.code, guest_token, newPlayer.id);
-      } else {
-        setError(data.error?.message || 'Failed to start single-player game.');
-        setConnectionStatus('disconnected');
-        sfx.playError();
-      }
-    } catch (err) {
-      setError('Connection error. Please try again.');
-      setConnectionStatus('disconnected');
-      sfx.playError();
-    }
-  };
-
-  const handleStartGame = async () => {
-    if (!room) return;
-    const token = localStorage.getItem('bingo_guestToken');
-    try {
-      const res = await fetch(`/api/rooms/${room.code}/start/`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `GuestToken ${token}`,
-        },
-      });
-      const data = await res.json();
+      const data = await response.json();
       if (!data.success) {
-        setError(data.error?.message || 'Failed to start game.');
-        sfx.playError();
+        clearMove();
+        setError(data.error?.message || 'Could not start the game.');
+      } else {
+        setSending(false);
       }
-    } catch (err) {
-      setError('Network error starting game.');
-      sfx.playError();
+    } catch {
+      clearMove();
+      setError('Could not confirm the game status. Reconnecting...');
+      wsRef.current?.close();
+    } finally {
+      pending.current = false;
     }
   };
 
   const handleSelectNumber = (num: number) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN && room) {
-      wsRef.current.send(JSON.stringify({ type: 'select_number', number: num }));
-    }
+    const socket = wsRef.current;
+    if (socket?.readyState !== WebSocket.OPEN || moveTimeout.current ||
+        room?.currentTurnPlayerId !== playerId || room.selectedNumbers.includes(num)) return;
+    setSending(true);
+    moveTimeout.current = setTimeout(() => socket.close(), 10000);
+    socket.send(JSON.stringify({type:'select_number',number:num}));
   };
 
-  const handlePlayAgain = async () => {
-    if (!room) return;
-    const token = localStorage.getItem('bingo_guestToken');
-    try {
-      const res = await fetch(`/api/rooms/${room.code}/play-again/`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `GuestToken ${token}`,
-        },
-      });
-      const data = await res.json();
-      if (!data.success) {
-        setError(data.error?.message || 'Failed to restart game.');
-        sfx.playError();
+  const handleLeaveRoom = async () => {
+    if (room?.status === 'WAITING') {
+      try {
+        const res = await fetch(`/api/rooms/${room.code}/leave/`, {
+          method: 'POST',
+          headers: { Authorization: `GuestToken ${sessionStorage.getItem('bingo_guestToken')}` },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!res.ok && ![401, 403, 404].includes(res.status)) {
+          setError('Room changed. Please try leaving again.');
+          return;
+        }
+      } catch {
+        setError('Could not leave the lobby. Check your connection and retry.');
+        return;
       }
-    } catch (err) {
-      setError('Network error restarting game.');
-      sfx.playError();
     }
-  };
-
-  const handleLeaveRoom = () => {
+    setError(null);
+    setConnectionStatus('disconnected');
+    setIsReconnecting(false);
     cleanupWebSocket();
     cleanupSessionCache();
     setRoom(null);
     setRoomCodeInput('');
   };
 
-  // ── Render ────────────────────────────────────────────────────────────────────
-  return (
-    <div className="min-h-screen text-slate-100 font-sans flex flex-col justify-between selection:bg-indigo-500/30 selection:text-white relative overflow-x-hidden">
-      {/* Animated mesh background */}
-      <div className="mesh-bg" />
-
-      {/* Network status indicators */}
-      {connectionStatus === 'connecting' && (
-        <div className="fixed top-4 right-4 z-50 flex items-center gap-2 bg-indigo-950/80 backdrop-blur-md text-white px-4 py-2 rounded-xl shadow-lg border border-white/10 text-xs font-semibold animate-pulse">
-          <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-          <span>Synchronizing...</span>
-        </div>
-      )}
-
-      {connectionStatus === 'disconnected' && room && (
-        <div className="fixed top-4 right-4 z-50 flex items-center gap-2 bg-rose-600/90 backdrop-blur-md text-white px-4 py-2 rounded-xl shadow-lg border border-white/10 text-xs font-semibold">
-          <WifiOff className="w-4 h-4" />
-          <span>Connection lost. Reconnecting...</span>
-        </div>
-      )}
-
-      {/* Main content */}
-      <main className={`flex-grow flex justify-center z-10 ${room && room.status === 'ACTIVE' ? 'items-start p-0' : 'items-start sm:items-center p-4 py-6 sm:py-12 md:p-8'}`}>
-        {isReconnecting ? (
-          <div className="text-center p-8 max-w-sm glass rounded-2xl border border-white/10 shadow-xl">
-            <RefreshCw className="w-10 h-10 text-indigo-400 animate-spin mx-auto mb-4" />
-            <h3 className="font-display font-bold text-lg text-white">Rejoining Game...</h3>
-            <p className="text-xs text-slate-300 mt-1">Restoring your session board. One moment...</p>
-          </div>
-        ) : !authUser ? (
-          // ── Login Screen ─────────────────────────────────────────────────────
-          <LoginView
-            onAuthSuccess={handleAuthSuccess}
-            onGuestPlay={handleGuestPlay}
-            error={error}
-          />
-        ) : !room ? (
-          // ── Home / Create+Join ────────────────────────────────────────────────
-          <HomeView
-            playerName={playerName}
-            setPlayerName={setPlayerName}
-            roomCodeInput={roomCodeInput}
-            setRoomCodeInput={setRoomCodeInput}
-            onCreateRoom={handleCreateRoom}
-            onJoinRoom={handleJoinRoom}
-            onStartVsComputer={handleStartVsComputer}
-            onLogout={handleLogout}
-            authUser={authUser}
-            error={error}
-          />
-        ) : room.status === 'WAITING' ? (
-          <WaitingView
-            room={room}
-            playerId={playerId}
-            onStartGame={handleStartGame}
-            onLeaveRoom={handleLeaveRoom}
-          />
-        ) : room.status === 'ACTIVE' ? (
-          <GameView
-            room={room}
-            playerId={playerId}
-            onSelectNumber={handleSelectNumber}
-            onLeaveRoom={handleLeaveRoom}
-            authUser={authUser}
-          />
-        ) : (
-          <WinnerView
-            room={room}
-            playerId={playerId}
-            onPlayAgain={handlePlayAgain}
-            onLeaveRoom={handleLeaveRoom}
-          />
-        )}
-      </main>
-
-      {/* Footer */}
-      <footer className="py-6 border-t border-white/5 bg-black/20 text-center text-xs text-slate-400/80 font-medium tracking-tight z-10 backdrop-blur-sm">
-        Multiplayer Bingo Game Engine © 2026 • Server-Authoritative Real-Time Gameplay
-      </footer>
-    </div>
-  );
+  const busy = sending || connectionStatus !== 'connected';
+  const shared = {playerId, onLeaveRoom:handleLeaveRoom, busy};
+  return <div className="shell">
+    <header className="row">
+      <div className="brand" aria-label="Bingo">{[...'BINGO'].map(l=><b key={l}>{l}</b>)}</div>
+      <div className="row end">
+        <button className="ghost" aria-label="How to play" onClick={()=>rules.current?.showModal()}><CircleHelp/><span>How to play</span></button>
+        <button id="btn-toggle-mute" className="ghost" aria-label={muted?'Enable sound':'Mute sound'}
+          onClick={()=>{localStorage.setItem('bingo_muted',String(!muted));setMuted(!muted);}}>
+          {muted?<VolumeX/>:<Volume2/>}
+        </button>
+      </div>
+    </header>
+    <main>
+      {isReconnecting ? <section className="paper lobby" role="status">
+        <h2>Rejoining your game…</h2><p>Restoring your board and the latest calls.</p>
+        <button className="ghost" onClick={handleLeaveRoom}>Cancel</button>
+      </section> : !authUser ?
+        <LoginView onAuthSuccess={handleAuthSuccess} onGuestPlay={handleGuestPlay} error={error}/> :
+      !room ? <HomeView playerName={playerName} setPlayerName={setPlayerName}
+        roomCodeInput={roomCodeInput} setRoomCodeInput={setRoomCodeInput}
+        onCreateRoom={handleCreateRoom} onJoinRoom={handleJoinRoom} onStartVsComputer={handleStartVsComputer}
+        onLogout={handleLogout} authUser={authUser} error={error} busy={connectionStatus==='connecting'}/> :
+      room.status==='WAITING' ? <WaitingView {...shared} room={room} onStartGame={()=>roomAction('start')}/> :
+      room.status==='ACTIVE' ? <GameView {...shared} room={room} onSelectNumber={handleSelectNumber}/> :
+      <WinnerView {...shared} room={room} onPlayAgain={()=>roomAction('play-again')}/>}
+    </main>
+    {!isReconnecting && (connectionStatus==='connecting'||(room&&connectionStatus==='disconnected')) &&
+      <div className="toast" role="status">{room?'Connecting to room…':'Setting up your game…'}</div>}
+    {room && error && <div className="toast" role="alert">{error}
+      <button onClick={()=>setError(null)} aria-label="Dismiss"><X/></button></div>}
+    <dialog ref={rules} aria-labelledby="rules-title">
+      <h2 id="rules-title">How to play</h2>
+      <ol>
+        <li>Each player gets the numbers 1–25 in a different order.</li>
+        <li>On your turn, choose an unmarked number. It gets marked on every board.</li>
+        <li>Finish a row, column or diagonal to earn a letter. The same square can count toward several lines.</li>
+        <li>Complete five lines to win. Players who finish on the same call share first place.</li>
+      </ol>
+      <button className="primary" onClick={()=>rules.current?.close()}>Got it</button>
+    </dialog>
+  </div>;
 }

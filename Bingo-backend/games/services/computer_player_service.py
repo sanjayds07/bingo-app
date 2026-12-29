@@ -82,7 +82,7 @@ def _execute_computer_turn(game_id: str):
     with transaction.atomic():
         try:
             # Lock the game session row to prevent race conditions
-            game = GameSession.objects.select_for_update().select_related('room', 'current_turn_player').get(id=game_id)
+            game = GameSession.objects.select_for_update(of=('self',)).select_related('room', 'current_turn_player').get(id=game_id)
         except GameSession.DoesNotExist:
             logger.warning('[Computer] Game %s not found for computer turn execution', game_id)
             return

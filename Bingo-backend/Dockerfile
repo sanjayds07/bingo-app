@@ -1,31 +1,18 @@
-# ── Production Dockerfile for Django/Channels Bingo Backend ───────────────────
+FROM node:24-bookworm-slim AS client
+WORKDIR /web
+COPY Bingo-frontemd/package*.json ./
+RUN npm ci
+COPY Bingo-frontemd/ ./
+RUN npm run lint && npm test && npm run build
 
-FROM python:3.11-slim
-
-# Set build & environment configurations
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PORT=8000
-
-WORKDIR /app
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libpq-dev \
-    curl \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy and install python dependencies
-COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy project files
-COPY . /app/
-
-# Expose port
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app/Bingo-backend
+COPY Bingo-backend/requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt && useradd --create-home bingo
+COPY --chown=bingo:bingo Bingo-backend/ ./
+COPY --from=client /web/dist /app/Bingo-frontemd/dist
+RUN mkdir -p staticfiles && chown bingo:bingo staticfiles
+USER bingo
 EXPOSE 8000
-
-# Start Daphne as the production ASGI server to handle both HTTP and WebSockets
-CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "config.asgi:application"]
+CMD ["sh", "start.sh"]

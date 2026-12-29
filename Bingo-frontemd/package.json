@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "start": "node dist/server.cjs",
+    "build": "node build.mjs",
+    "start": "cd ../Bingo-backend && python -m daphne -b 127.0.0.1 -p 8000 config.asgi:application",
     "clean": "rm -rf dist server.js",
+    "test": "node test-ui.cjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

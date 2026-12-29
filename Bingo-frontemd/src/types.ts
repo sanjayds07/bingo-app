@@ -27,6 +27,8 @@ export interface GameRoom {
   selectedNumbers: number[];
   currentTurnPlayerId: string;
   winnerId: string | null;
+  winnerIds?: string[];
+  minPlayers?: number;
   hostId: string;
   createdAt: number;
 }

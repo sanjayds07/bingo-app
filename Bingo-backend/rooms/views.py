@@ -18,12 +18,10 @@ from rest_framework.views import APIView
 from accounts.authentication import GuestUser
 from config.errors import PlayerNotInRoom
 from games.services.game_service import start_game, start_rematch
-from realtime.events import build_player_joined_event, build_game_started_event
 
 from . import services
 from .serializers import (
     CreateRoomSerializer,
-    GameRoomSerializer,
     JoinRoomSerializer,
 )
 
@@ -65,7 +63,7 @@ class CreateRoomView(APIView):
         return Response({
             'success': True,
             'room_code': room.room_code,
-            'room': services.serialize_game_room(room),
+            'room': services.serialize_game_room(room, player.pk),
             'player': {
                 'id': str(player.id),
                 'display_name': player.display_name,
@@ -103,7 +101,7 @@ class JoinRoomView(APIView):
         return Response({
             'success': True,
             'room_code': room.room_code,
-            'room': services.serialize_game_room(room),
+            'room': services.serialize_game_room(room, player.pk),
             'player': {
                 'id': str(player.id),
                 'display_name': player.display_name,
@@ -123,10 +121,38 @@ class RoomDetailView(APIView):
 
     def get(self, request, room_code):
         room = services.get_room(room_code)
+        player = _get_player_from_request(request, room)
         return Response({
             'success': True,
-            'room': services.serialize_game_room(room),
+            'room': services.serialize_game_room(room, player.pk),
         })
+
+
+class LeaveRoomView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, room_code):
+        from django.db import transaction
+        from .models import GameRoom
+        from config.errors import RoomNotWaiting
+
+        with transaction.atomic():
+            room = GameRoom.objects.select_for_update().get(pk=services.get_room(room_code).pk)
+            player = _get_player_from_request(request, room)
+            if room.status != GameRoom.Status.WAITING:
+                raise RoomNotWaiting()
+            was_host = player.is_host
+            player.delete()
+            if was_host:
+                successor = room.players.first()
+                if successor:
+                    successor.is_host = True
+                    successor.save(update_fields=['is_host'])
+                else:
+                    room.status = GameRoom.Status.CLOSED
+                    room.save(update_fields=['status'])
+            transaction.on_commit(lambda: _broadcast_room_updated(room))
+        return Response({'success': True})
 
 
 class StartGameView(APIView):
@@ -181,24 +207,5 @@ class PlayAgainView(APIView):
 
 
 def _broadcast_room_updated(room):
-    """Broadcast ROOM_UPDATED event with full room state to the group."""
-    from channels.layers import get_channel_layer
-    from asgiref.sync import async_to_sync
-
-    channel_layer = get_channel_layer()
-    if channel_layer:
-        try:
-            async_to_sync(channel_layer.group_send)(
-                f'game_{room.room_code}',
-                {
-                    'type': 'game.event',
-                    'event': {
-                        'type': 'ROOM_UPDATED',
-                        'payload': {
-                            'room': services.serialize_game_room(room),
-                        }
-                    }
-                }
-            )
-        except Exception as exc:
-            logger.warning('[WS] Failed to broadcast ROOM_UPDATED: %s', exc)
+    from games.services.game_service import _send_game_update
+    _send_game_update(room.room_code, {})
