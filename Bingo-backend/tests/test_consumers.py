@@ -86,6 +86,17 @@ class TestGameConsumer(TransactionTestCase):
         await communicator.disconnect()
 
     @pytest.mark.asyncio
+    async def test_reconnect_without_trailing_slash(self):
+        ws = WebsocketCommunicator(
+            self.application,
+            f'/ws/games/{self.room.room_code.lower()}?token={self.host_token}'
+        )
+        assert (await ws.connect(timeout=5))[0]
+        event = await ws.receive_json_from(timeout=5)
+        assert event['payload']['room']['code'] == self.room.room_code
+        await ws.disconnect()
+
+    @pytest.mark.asyncio
     async def test_ping_pong(self):
         communicator = WebsocketCommunicator(
             self.application,

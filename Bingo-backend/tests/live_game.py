@@ -76,6 +76,9 @@ def play(computer):
                 break
             if count == 4:
                 sockets[0].close()
+                snapshot = api(path, player=host)['room']
+                assert snapshot['selectedNumbers'] == room['selectedNumbers']
+                assert snapshot['boards'][ids[0]] == room['boards'][ids[0]]
                 sockets[0] = open_socket(host)
                 assert update(sockets[0], host, count)['selectedNumbers'] == room['selectedNumbers']
             turn = room['currentTurnPlayerId']

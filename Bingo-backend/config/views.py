@@ -1,8 +1,9 @@
-import os
+from django.views.decorators.cache import never_cache
 from django.conf import settings
 from django.http import HttpResponse
 
 
+@never_cache
 def serve_react_app(request):
     """
     Serve the main React application entrypoint index.html

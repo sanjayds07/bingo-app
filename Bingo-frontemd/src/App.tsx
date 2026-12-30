@@ -35,11 +35,13 @@ export default function App() {
 
   const rules = useRef<HTMLDialogElement>(null);
   const [muted,setMuted] = useState(() => localStorage.getItem('bingo_muted')==='true');
+  const [pendingNumber,setPendingNumber] = useState<number|null>(null);
   const [sending,setSending] = useState(false);
   const moveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearMove = () => {
     if (moveTimeout.current) clearTimeout(moveTimeout.current);
     moveTimeout.current = null;
+    setPendingNumber(null);
     setSending(false);
   };
   const failures = useRef(0);
@@ -67,7 +69,25 @@ export default function App() {
       connectAndJoin(cachedRoom, cachedToken, cachedPlayerId);
     }
 
-    return () => { cleanupWebSocket(); };
+    const resume = () => {
+      if (document.hidden) return;
+      const current = wsRef.current;
+      if (current?.readyState === WebSocket.OPEN && Date.now()-lastMessage.current > 30000) {
+        current.close();
+      } else if (current?.readyState === WebSocket.CLOSED) {
+        const code = sessionStorage.getItem('bingo_roomCode');
+        const token = sessionStorage.getItem('bingo_guestToken');
+        const id = sessionStorage.getItem('bingo_playerId');
+        if (code && token && id) connectAndJoin(code,token,id);
+      }
+    };
+    document.addEventListener('visibilitychange',resume);
+    window.addEventListener('online',resume);
+    return () => {
+      document.removeEventListener('visibilitychange',resume);
+      window.removeEventListener('online',resume);
+      cleanupWebSocket();
+    };
   }, []);
 
   // Sync playerName when authUser changes
@@ -119,7 +139,7 @@ export default function App() {
     wsRef.current = socket;
 
     socket.onopen = () => {
-      setConnectionStatus('connected');
+      // Wait for the authoritative board before enabling input.
       lastMessage.current = Date.now();
       setupPing(socket);
     };
@@ -135,6 +155,7 @@ export default function App() {
             const { room: updatedRoom } = payload;
             clearTimeout(initialTimeout);
             clearMove();
+            setConnectionStatus('connected');
             failures.current = 0;
             setIsReconnecting(false);
             setPlayerId(assignedPlayerId);
@@ -165,20 +186,53 @@ export default function App() {
       }
     };
 
-    socket.onclose = event => {
+    socket.onclose = async event => {
       clearTimeout(initialTimeout);
       clearInterval(pingIntervalRef.current);
+      clearMove();
       setConnectionStatus('disconnected');
-      if (event.code === 4001 || event.code === 4003 || ++failures.current > 5) {
-        if (event.code === 4001 || event.code === 4003) cleanupSessionCache();
+      const endSession = (message:string) => {
+        cleanupWebSocket();
+        cleanupSessionCache();
         setRoom(null);
         setIsReconnecting(false);
-        setError('Could not reconnect. Reload to retry or join another room.');
+        setError(message);
+      };
+      if (event.code === 4001 || event.code === 4003) {
+        endSession('Your session ended. Please join a new room.');
         return;
       }
+      // A failed upgrade may hide the server's close code. Only discard the
+      // session on a definitive response from our own authenticated room API.
+      try {
+        const response = await fetch('/api/rooms/'+targetRoomCode+'/', {
+          headers:{Authorization:'GuestToken '+guestToken},
+          cache:'no-store', signal:AbortSignal.timeout(5000),
+        });
+        const data = await response.json();
+        if (wsRef.current !== socket) return;
+        const code = data?.error?.code;
+        if (response.status===404 && code==='ROOM_NOT_FOUND') {
+          endSession('This room is no longer available. Join a new room to play.');
+          return;
+        }
+        if ((response.status===401 && code==='UNAUTHORIZED') ||
+            (response.status===403 && code==='PLAYER_NOT_IN_ROOM')) {
+          endSession('Your session ended. Please join a new room.');
+          return;
+        }
+        if (response.ok && data?.room?.code===targetRoomCode) {
+          setRoom(data.room);
+          setIsReconnecting(false);
+        }
+      } catch {
+        // Offline, gateway HTML and timeouts are transient. Never replay a move.
+      }
+      if (wsRef.current !== socket) return;
+      failures.current++;
       reconnectTimeoutRef.current = setTimeout(() => {
-        connectAndJoin(targetRoomCode, guestToken, assignedPlayerId);
-      }, Math.min(1000 * 2 ** (failures.current - 1), 8000));
+        if (wsRef.current === socket) connectAndJoin(targetRoomCode, guestToken, assignedPlayerId);
+      }, Math.min(750 * 2 ** Math.min(failures.current-1,4), 10000));
     };
 
     socket.onerror = (err) => {
@@ -241,6 +295,14 @@ export default function App() {
         body: JSON.stringify({ display_name: playerName.trim(), ...extra }),
         signal: AbortSignal.timeout(15000),
       });
+      if (res.status === 404) {
+        const detail = await res.json().catch(()=>null);
+        setError(detail?.error?.code === 'ROOM_NOT_FOUND'
+          ? 'Room not found. Check the six-character code with the host.'
+          : 'The game service is unavailable. Refresh the page and try again.');
+        setConnectionStatus('disconnected');
+        return;
+      }
       const data = await res.json();
       if (!res.ok || !data.success) {
         setError(data.error?.message || 'Could not enter the room.');
@@ -290,6 +352,18 @@ export default function App() {
         headers: {Authorization: 'GuestToken ' + sessionStorage.getItem('bingo_guestToken')},
         signal:AbortSignal.timeout(12000),
       });
+      if (response.status === 404) {
+        const detail = await response.json().catch(()=>null);
+        if (detail?.error?.code === 'ROOM_NOT_FOUND') {
+          cleanupWebSocket();
+          cleanupSessionCache();
+          setRoom(null);
+          setConnectionStatus('disconnected');
+          setError('This room is no longer available. Join a new room to play.');
+          return;
+        }
+        throw new Error('Game route unavailable');
+      }
       const data = await response.json();
       if (!data.success) {
         clearMove();
@@ -311,11 +385,13 @@ export default function App() {
     if (socket?.readyState !== WebSocket.OPEN || moveTimeout.current ||
         room?.currentTurnPlayerId !== playerId || room.selectedNumbers.includes(num)) return;
     setSending(true);
+    setPendingNumber(num);
     moveTimeout.current = setTimeout(() => socket.close(), 10000);
     socket.send(JSON.stringify({type:'select_number',number:num}));
   };
 
   const handleLeaveRoom = async () => {
+    if (isReconnecting) cleanupWebSocket();
     if (room?.status === 'WAITING') {
       try {
         const res = await fetch(`/api/rooms/${room.code}/leave/`, {
@@ -343,7 +419,7 @@ export default function App() {
 
   const busy = sending || connectionStatus !== 'connected';
   const shared = {playerId, onLeaveRoom:handleLeaveRoom, busy};
-  return <div className="shell">
+  return <div className={room?.status==='ACTIVE' && !isReconnecting ? 'shell playing' : 'shell'}>
     <header className="row">
       <div className="brand" aria-label="Bingo">{[...'BINGO'].map(l=><b key={l}>{l}</b>)}</div>
       <div className="row end">
@@ -365,7 +441,7 @@ export default function App() {
         onCreateRoom={handleCreateRoom} onJoinRoom={handleJoinRoom} onStartVsComputer={handleStartVsComputer}
         onLogout={handleLogout} authUser={authUser} error={error} busy={connectionStatus==='connecting'}/> :
       room.status==='WAITING' ? <WaitingView {...shared} room={room} onStartGame={()=>roomAction('start')}/> :
-      room.status==='ACTIVE' ? <GameView {...shared} room={room} onSelectNumber={handleSelectNumber}/> :
+      room.status==='ACTIVE' ? <GameView {...shared} reconnecting={connectionStatus!=='connected'} room={room} pendingNumber={pendingNumber} onSelectNumber={handleSelectNumber}/> :
       <WinnerView {...shared} room={room} onPlayAgain={()=>roomAction('play-again')}/>}
     </main>
     {!isReconnecting && (connectionStatus==='connecting'||(room&&connectionStatus==='disconnected')) &&
